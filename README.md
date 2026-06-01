@@ -57,27 +57,35 @@ Base package: `com.rtb.rtb_engine`
 
 ```
 com.rtb.rtb_engine/
-├── RtbEngineApplication.java
-├── config/          Kafka, Redis, Netty bootstrap
-├── openrtb/        BidRequest, BidResponse models
-├── bid/             Bid evaluation (controller, service, impl)
-├── win/             Win notification
-├── auctionlog/      Entity, repository, service, GET API
-├── campaign/        Redis campaign budgets (Lua script)
-├── event/           Kafka producer & consumer
-└── netty/           NettyBidServer, BidHttpHandler
+├── config/           Cross-cutting (Kafka, Redis, Netty)
+├── openrtb/          Shared JSON models (no controller)
+├── bid/              controller + service/impl + internal helpers (SLA, idempotency)
+├── win/              controller + service/impl
+├── auctionlog/       entity + repository + service/impl + controller
+├── campaign/         controller + dto + service/impl (Redis — no JPA)
+├── event/            producer + consumer (no controller)
+└── netty/            Netty server + handler (port 8080)
 ```
+
+### When is a controller required?
+
+| Package | Controller? | Why |
+|---------|-------------|-----|
+| `bid`, `win`, `auctionlog`, `campaign` | Yes | HTTP APIs for clients / ops |
+| `campaign` → `CampaignTargetingService` | **No** | Internal logic called by `BiddingServiceImpl` on every bid |
+| `bid` → `AuctionIdempotencyService`, `BidDeadline` | **No** | Internal hot-path helpers |
+| `event` | **No** | Kafka messaging only |
+| `openrtb` | **No** | Shared DTOs, not a feature boundary |
+
+**Rule:** Controller = something you expose over HTTP. Service without controller = internal domain logic used by other services.
 
 | Module | Responsibility |
 |--------|----------------|
-| `config` | `KafkaConfig`, `RedisConfig`, `NettyServerConfig` |
-| `openrtb` | OpenRTB JSON DTOs |
-| `bid` | `BiddingServiceImpl` — pricing, Redis, Kafka publish |
-| `win` | `WinServiceImpl` — WIN events |
-| `auctionlog` | JPA `auction_log`, `GET /auctions/{id}` |
-| `campaign` | Seed budgets; atomic deduct in Redis |
-| `event` | `AuctionEvent` → Kafka → DB consumer |
-| `netty` | `POST /bid` on port 8080 |
+| `bid` | `BiddingServiceImpl` orchestrates bid; `BidController` + Netty |
+| `campaign` | Targeting + Redis budgets; `CampaignController` for budgets/preview |
+| `win` | Win notices |
+| `auctionlog` | Persisted audit trail (`auction_log`) |
+| `event` | Async Kafka pipeline |
 
 Seeded campaigns: `camp-001`, `camp-002`, `camp-003`.
 
@@ -86,94 +94,125 @@ Seeded campaigns: `camp-001`, `camp-002`, `camp-003`.
 ## 4. Architecture
 
 ```
-SSP / Client
-    │ POST /bid
+POST /bid (:8080 Netty or :8081 Spring)
+    │
     ▼
-:8080 Netty ──► BiddingService ──► Redis (budget, cache)
-                      │
-                      └──► Kafka (rtb.auction.events)
-                                │
-                                ▼
-                      Consumer ──► PostgreSQL (auction_log)
+BiddingServiceImpl
+    ├── AuctionIdempotencyService (Redis)     ← internal, no controller
+    ├── CampaignTargetingService              ← internal, no controller
+    ├── CampaignBudgetService (Redis Lua)     ← internal; ops API on /campaigns
+    ├── BidDeadline (100ms SLA)               ← internal
+    └── Kafka → consumer → PostgreSQL
 
-:8081 Spring ── POST /win ──► Kafka ──► DB
-              GET /auctions ◄── JPA read
+GET/POST /campaigns/*  → preview targeting & view budgets (ops only)
+POST /win, GET /auctions  → Spring :8081
 ```
 
-**Design:** The bid HTTP path does **not** wait for database writes. Kafka consumer persists asynchronously.
+**Design:** Targeting and budget deduction run **inside** `POST /bid`, not via separate HTTP calls. That keeps latency under 100ms.
 
 ---
 
-## 5. API Endpoints
+## 5. API Reference
 
-### POST /bid — Submit bid (primary: Netty)
+**Base URLs**
+
+| Service | Base URL |
+|---------|----------|
+| Netty (bid) | `http://localhost:8080` |
+| Spring (bid, win, auctions, actuator) | `http://localhost:8081` |
+
+| Header | Value |
+|--------|--------|
+| `Content-Type` | `application/json` (POST with body) |
+
+---
+
+### 5.1 POST /bid — Netty (primary)
 
 | | |
 |---|---|
-| **URL** | `http://localhost:8080/bid` (Netty) or `http://localhost:8081/bid` (REST) |
-| **Method** | POST |
-| **Content-Type** | `application/json` |
+| **Method** | `POST` |
+| **URL** | `http://localhost:8080/bid` |
 
-**Why:** Main DSP interface — what an SSP calls during an auction.
+| Status | When | Body |
+|--------|------|------|
+| `200` | Bid placed | `BidResponse` JSON |
+| `204` | No bid / SLA exceeded | empty |
+| `400` | Validation / bad JSON | `{"error":...}` |
+| `409` | Duplicate `id` (no cache) | `{"error":"duplicate_auction",...}` |
 
-**Request example:**
+**Required JSON fields:** `id` (unique, max 128), `imp[]` (min 1), `imp[].id`. Optional: `bidfloor`, `banner`, `site`, `device`, `tmax` (SLA = `min(tmax, 100)` ms).
+
+---
+
+### 5.2 POST /bid — Spring (fallback)
+
+| | |
+|---|---|
+| **Method** | `POST` |
+| **URL** | `http://localhost:8081/bid` |
+
+Same request/response rules as §5.1.
+
+---
+
+### 5.3 POST /win/{auctionId}
+
+| | |
+|---|---|
+| **Method** | `POST` |
+| **URL** | `http://localhost:8081/win/{auctionId}?price={clearingPrice}` |
+| **Example** | `http://localhost:8081/win/auction-001?price=1.10` |
+
+| Status | Body |
+|--------|------|
+| `202 Accepted` | empty |
+
+---
+
+### 5.4 GET /auctions/{auctionId}
+
+| | |
+|---|---|
+| **Method** | `GET` |
+| **URL** | `http://localhost:8081/auctions/{auctionId}` |
+
+| Status | Body |
+|--------|------|
+| `200` | `AuctionLog` JSON (`status`: `BID`, `NO_BID`, `WIN`) |
+| `404` | empty (wait 1–2s after bid if Kafka is still processing) |
+
+---
+
+### 5.5 Campaign ops (Spring only)
+
+Not used by SSPs during auctions — for debugging and demos.
+
+| Method | URL | Purpose |
+|--------|-----|---------|
+| `GET` | `/campaigns/budgets` | List remaining Redis budgets |
+| `GET` | `/campaigns/{campaignId}/budget` | One campaign budget |
+| `POST` | `/campaigns/targeting/preview` | Dry-run targeting (same rules as bid path) |
+
+**POST /campaigns/targeting/preview** — same body as bid request. **Output `200`:**
 
 ```json
 {
-  "id": "auction-001",
-  "imp": [{
-    "id": "1",
-    "banner": { "w": 300, "h": 250 },
-    "bidfloor": 0.5
-  }],
-  "site": { "domain": "example.com", "page": "https://example.com/news" },
-  "user": { "id": "user-123" },
-  "tmax": 120
+  "auctionId": "auction-001",
+  "eligibleCampaignsInOrder": ["camp-001", "camp-002", "camp-003"],
+  "note": "Preview only — does not deduct budget or publish Kafka events"
 }
 ```
 
-| HTTP | Meaning |
-|------|---------|
-| 200 | Bid placed — `BidResponse` JSON |
-| 204 | No bid — empty body |
-| 400 | Invalid JSON |
-
-**Side effects:** Redis budget deduct, bid cache, Kafka `BID` or `NO_BID`.
-
 ---
 
-### POST /win/{auctionId} — Win notification
+### 5.6 Actuator
 
-| | |
-|---|---|
-| **URL** | `http://localhost:8081/win/auction-001?price=1.10` |
-| **Response** | `202 Accepted` |
-
-**Why:** SSP notifies the winning DSP of the clearing price for spend and reporting.
-
-**Side effects:** Kafka `WIN` → consumer updates `auction_log`.
-
----
-
-### GET /auctions/{auctionId} — Auction log
-
-| | |
-|---|---|
-| **URL** | `http://localhost:8081/auctions/auction-001` |
-| **200** | Latest `AuctionLog` JSON |
-| **404** | Not found yet (wait after bid / check Kafka) |
-
-**Why:** Verify Kafka → DB pipeline without SQL.
-
----
-
-### Actuator (port 8081)
-
-| Endpoint | Purpose |
-|----------|---------|
-| `GET /actuator/health` | Liveness (used by Docker) |
-| `GET /actuator/metrics` | Micrometer metrics |
-| `GET /actuator/prometheus` | Prometheus scrape |
+| Method | URL |
+|--------|-----|
+| `GET` | `http://localhost:8081/actuator/health` |
+| `GET` | `http://localhost:8081/actuator/metrics` |
+| `GET` | `http://localhost:8081/actuator/prometheus` |
 
 ---
 
@@ -185,11 +224,16 @@ SSP / Client
 | User / password | `postgres` / `root` |
 | Table | `auction_log` (auto-created by Hibernate) |
 
-```sql
-SELECT * FROM auction_log ORDER BY created_at DESC;
-```
+**`auction_id` is unique** (constraint `uk_auction_log_auction_id`). One row per auction; win updates that row.
 
 Rows appear **1–2 seconds after bid** (Kafka consumer). Status: `BID`, `NO_BID`, `WIN`.
+
+| Feature | Behavior |
+|---------|----------|
+| **100ms SLA** | Budget = `min(tmax, rtb.bid.sla-ms)`; checked during targeting/budget loop |
+| **SLA exceeded** | HTTP **204** + Kafka `NO_BID` (`sla_exceeded`) |
+| **Duplicate auctionId** | Redis idempotency; returns cached bid or **409 Conflict** |
+| **Targeting** | Domain/device/floor rules order campaigns before budget deduct |
 
 ---
 

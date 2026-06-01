@@ -19,9 +19,9 @@ public class AuctionEventConsumer {
         log.info("Consuming {} event for auction {}", event.getEventType(), event.getAuctionId());
         switch (event.getEventType()) {
             case BID, NO_BID -> auctionLogService.saveFromEvent(event);
-            case WIN -> auctionLogService.findLatestByAuctionId(event.getAuctionId())
+            case WIN -> auctionLogService.findByAuctionId(event.getAuctionId())
                     .ifPresentOrElse(
-                            log -> auctionLogService.updateWin(event.getAuctionId(), event.getBidPrice()),
+                            ignored -> auctionLogService.updateWin(event.getAuctionId(), event.getBidPrice()),
                             () -> auctionLogService.saveFromEvent(event));
             default -> log.warn("Unknown event type: {}", event.getEventType());
         }

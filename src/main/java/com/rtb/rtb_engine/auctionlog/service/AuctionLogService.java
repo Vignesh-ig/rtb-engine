@@ -8,7 +8,7 @@ public interface AuctionLogService {
 
     AuctionLog saveFromEvent(AuctionEvent event);
 
-    Optional<AuctionLog> findLatestByAuctionId(String auctionId);
+    Optional<AuctionLog> findByAuctionId(String auctionId);
 
     AuctionLog updateWin(String auctionId, double clearingPrice);
 }

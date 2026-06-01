@@ -3,6 +3,7 @@ package com.rtb.rtb_engine.bid.controller;
 import com.rtb.rtb_engine.bid.service.BiddingService;
 import com.rtb.rtb_engine.openrtb.model.BidRequest;
 import com.rtb.rtb_engine.openrtb.model.BidResponse;
+import jakarta.validation.Valid;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -21,7 +22,7 @@ public class BidController {
     private final BiddingService biddingService;
 
     @PostMapping(consumes = "application/json", produces = "application/json")
-    public ResponseEntity<BidResponse> bid(@RequestBody BidRequest request) {
+    public ResponseEntity<BidResponse> bid(@Valid @RequestBody BidRequest request) {
         long start = System.currentTimeMillis();
         Optional<BidResponse> response = biddingService.evaluate(request);
         long elapsed = System.currentTimeMillis() - start;

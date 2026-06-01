@@ -2,8 +2,13 @@ package com.rtb.rtb_engine.bid.service.impl;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.rtb.rtb_engine.bid.service.AuctionIdempotencyService;
 import com.rtb.rtb_engine.bid.service.BiddingService;
+import com.rtb.rtb_engine.bid.sla.BidDeadline;
 import com.rtb.rtb_engine.campaign.service.CampaignBudgetService;
+import com.rtb.rtb_engine.campaign.service.CampaignTargetingService;
+import com.rtb.rtb_engine.common.exception.DuplicateAuctionException;
+import com.rtb.rtb_engine.common.exception.SlaExceededException;
 import com.rtb.rtb_engine.event.model.AuctionEvent;
 import com.rtb.rtb_engine.event.producer.AuctionEventProducer;
 import com.rtb.rtb_engine.openrtb.model.BidRequest;
@@ -23,9 +28,9 @@ import org.springframework.stereotype.Service;
 @Slf4j
 public class BiddingServiceImpl implements BiddingService {
 
-    private static final List<String> CAMPAIGN_ORDER = List.of("camp-001", "camp-002", "camp-003");
-
     private final CampaignBudgetService campaignBudgetService;
+    private final CampaignTargetingService campaignTargetingService;
+    private final AuctionIdempotencyService idempotencyService;
     private final AuctionEventProducer eventProducer;
     private final StringRedisTemplate redisTemplate;
     private final ObjectMapper objectMapper;
@@ -42,6 +47,10 @@ public class BiddingServiceImpl implements BiddingService {
     @Override
     public Optional<BidResponse> evaluate(BidRequest request) {
         long start = System.currentTimeMillis();
+        String auctionId = request.getId();
+        BidDeadline deadline = BidDeadline.fromTmaxAndSla(request.getTmax(), slaMs);
+
+        assertWithinSla(auctionId, start, deadline);
 
         if (request.getImp() == null || request.getImp().isEmpty()) {
             publishNoBid(request, null, start, "missing_imp");
@@ -49,31 +58,70 @@ public class BiddingServiceImpl implements BiddingService {
         }
 
         BidRequest.Impression imp = request.getImp().get(0);
-        Optional<BidResponse> cached = readCache(request.getId());
-        if (cached.isPresent()) {
-            log.debug("Bid cache hit for auction {}", request.getId());
-            return cached;
-        }
 
-        for (String campaignId : CAMPAIGN_ORDER) {
-            double bidPrice = calculateBidPrice(request, imp);
-            long bidCents = Math.round(bidPrice * 100);
-
-            Optional<String> winner = campaignBudgetService.tryDeductBudget(campaignId, bidCents);
-            if (winner.isPresent()) {
-                BidResponse response = buildBidResponse(request, imp, campaignId, bidPrice);
-                cacheBid(request.getId(), response);
-                publishBid(request, imp, campaignId, bidPrice, start);
-                long elapsed = System.currentTimeMillis() - start;
-                if (elapsed > slaMs) {
-                    log.warn("SLA breach: auction {} took {}ms (tmax={})", request.getId(), elapsed, request.getTmax());
-                }
-                return Optional.of(response);
+        if (!idempotencyService.tryRegister(auctionId)) {
+            Optional<BidResponse> cached = readCache(auctionId);
+            if (cached.isPresent()) {
+                log.info("Duplicate auction {} — returning cached bid", auctionId);
+                return cached;
             }
+            throw new DuplicateAuctionException(auctionId);
         }
 
-        publishNoBid(request, imp, start, "no_budget");
-        return Optional.empty();
+        try {
+            Optional<BidResponse> cached = readCache(auctionId);
+            if (cached.isPresent()) {
+                return cached;
+            }
+
+            assertWithinSla(auctionId, start, deadline);
+
+            List<String> campaigns = campaignTargetingService.resolveEligibleCampaigns(request, imp);
+
+            for (String campaignId : campaigns) {
+                assertWithinSla(auctionId, start, deadline);
+
+                double bidPrice = calculateBidPrice(request, imp);
+                long bidCents = Math.round(bidPrice * 100);
+
+                Optional<String> winner = campaignBudgetService.tryDeductBudget(campaignId, bidCents);
+                if (winner.isPresent()) {
+                    BidResponse response = buildBidResponse(request, imp, campaignId, bidPrice);
+                    cacheBid(auctionId, response);
+                    publishBid(request, imp, campaignId, bidPrice, start);
+                    logTiming(auctionId, start, deadline, true);
+                    idempotencyService.markCompleted(auctionId);
+                    return Optional.of(response);
+                }
+            }
+
+            publishNoBid(request, imp, start, "no_budget");
+            idempotencyService.markCompleted(auctionId);
+            logTiming(auctionId, start, deadline, false);
+            return Optional.empty();
+        } catch (SlaExceededException ex) {
+            publishNoBid(request, imp, start, "sla_exceeded");
+            idempotencyService.markCompleted(auctionId);
+            throw ex;
+        }
+    }
+
+    private void assertWithinSla(String auctionId, long start, BidDeadline deadline) {
+        if (deadline.isExpired()) {
+            long elapsed = deadline.elapsedMs(start);
+            log.warn("SLA exceeded for auction {}: {}ms (budget {}ms)", auctionId, elapsed, deadline.budgetMs());
+            throw new SlaExceededException(auctionId, elapsed, deadline.budgetMs());
+        }
+    }
+
+    private void logTiming(String auctionId, long start, BidDeadline deadline, boolean bid) {
+        long elapsed = deadline.elapsedMs(start);
+        if (elapsed > deadline.budgetMs()) {
+            log.warn("SLA breach: auction {} {} in {}ms (budget {}ms)",
+                    auctionId, bid ? "BID" : "NO_BID", elapsed, deadline.budgetMs());
+        } else {
+            log.info("Auction {} {} in {}ms (budget {}ms)", auctionId, bid ? "BID" : "NO_BID", elapsed, deadline.budgetMs());
+        }
     }
 
     private void publishBid(BidRequest request, BidRequest.Impression imp, String campaignId, double bidPrice, long start) {
@@ -113,6 +161,10 @@ public class BiddingServiceImpl implements BiddingService {
         double sizeMultiplier = 1.0;
         if (imp.getBanner() != null && imp.getBanner().getW() != null && imp.getBanner().getW() >= 300) {
             sizeMultiplier = 1.5;
+        }
+        if (request.getDevice() != null && request.getDevice().getUa() != null
+                && request.getDevice().getUa().toLowerCase().contains("mobile")) {
+            sizeMultiplier *= 1.1;
         }
         return Math.min(base * sizeMultiplier * 1.2, 5.0);
     }

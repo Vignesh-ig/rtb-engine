@@ -60,7 +60,10 @@ rtb:
     worker-threads: 4
   bid:
     sla-ms: 100
+    default-tmax-ms: 100
   redis:
     campaign-budget-prefix: "campaign:budget:"
     bid-cache-prefix: "bid:cache:"
     bid-cache-ttl-seconds: 300
+    auction-idempotency-prefix: "auction:idempotent:"
+    auction-idempotency-ttl-seconds: 3600

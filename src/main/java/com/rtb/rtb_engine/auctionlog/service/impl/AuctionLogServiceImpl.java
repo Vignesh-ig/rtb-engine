@@ -4,13 +4,17 @@ import com.rtb.rtb_engine.auctionlog.entity.AuctionLog;
 import com.rtb.rtb_engine.auctionlog.repository.AuctionLogRepository;
 import com.rtb.rtb_engine.auctionlog.service.AuctionLogService;
 import com.rtb.rtb_engine.event.model.AuctionEvent;
+import java.time.Instant;
 import java.util.Optional;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 @Service
 @RequiredArgsConstructor
+@Slf4j
 public class AuctionLogServiceImpl implements AuctionLogService {
 
     private final AuctionLogRepository repository;
@@ -18,7 +22,65 @@ public class AuctionLogServiceImpl implements AuctionLogService {
     @Override
     @Transactional
     public AuctionLog saveFromEvent(AuctionEvent event) {
-        AuctionLog log = AuctionLog.builder()
+        validateEvent(event);
+        return repository.findByAuctionId(event.getAuctionId())
+                .map(existing -> mergeEvent(existing, event))
+                .orElseGet(() -> insertNew(event));
+    }
+
+    @Override
+    @Transactional(readOnly = true)
+    public Optional<AuctionLog> findByAuctionId(String auctionId) {
+        return repository.findByAuctionId(auctionId);
+    }
+
+    @Override
+    @Transactional
+    public AuctionLog updateWin(String auctionId, double clearingPrice) {
+        AuctionLog log = repository.findByAuctionId(auctionId)
+                .orElseThrow(() -> new IllegalArgumentException("Auction not found: " + auctionId));
+        if ("WIN".equals(log.getStatus())) {
+            return log;
+        }
+        log.setStatus("WIN");
+        log.setBidPrice(clearingPrice);
+        log.setUpdatedAt(Instant.now());
+        return repository.save(log);
+    }
+
+    private AuctionLog insertNew(AuctionEvent event) {
+        AuctionLog row = buildFromEvent(event);
+        try {
+            return repository.save(row);
+        } catch (DataIntegrityViolationException ex) {
+            log.warn("Concurrent insert for auction {}, merging", event.getAuctionId());
+            return repository.findByAuctionId(event.getAuctionId())
+                    .map(existing -> mergeEvent(existing, event))
+                    .orElseThrow(() -> ex);
+        }
+    }
+
+    private AuctionLog mergeEvent(AuctionLog existing, AuctionEvent event) {
+        if ("WIN".equals(existing.getStatus())) {
+            return existing;
+        }
+        if ("WIN".equals(event.getStatus())) {
+            existing.setStatus("WIN");
+            existing.setBidPrice(event.getBidPrice());
+        } else if (!"BID".equals(existing.getStatus())) {
+            existing.setStatus(event.getStatus());
+            existing.setBidPrice(event.getBidPrice());
+            existing.setCampaignId(event.getCampaignId());
+            existing.setImpressionId(event.getImpressionId());
+            existing.setDomain(event.getDomain());
+            existing.setProcessingTimeMs(event.getProcessingTimeMs());
+        }
+        existing.setUpdatedAt(Instant.now());
+        return repository.save(existing);
+    }
+
+    private static AuctionLog buildFromEvent(AuctionEvent event) {
+        return AuctionLog.builder()
                 .auctionId(event.getAuctionId())
                 .impressionId(event.getImpressionId())
                 .bidPrice(event.getBidPrice())
@@ -26,24 +88,19 @@ public class AuctionLogServiceImpl implements AuctionLogService {
                 .status(event.getStatus())
                 .campaignId(event.getCampaignId())
                 .processingTimeMs(event.getProcessingTimeMs())
-                .createdAt(event.getTimestamp())
+                .createdAt(event.getTimestamp() != null ? event.getTimestamp() : Instant.now())
                 .build();
-        return repository.save(log);
     }
 
-    @Override
-    @Transactional(readOnly = true)
-    public Optional<AuctionLog> findLatestByAuctionId(String auctionId) {
-        return repository.findTopByAuctionIdOrderByCreatedAtDesc(auctionId);
-    }
-
-    @Override
-    @Transactional
-    public AuctionLog updateWin(String auctionId, double clearingPrice) {
-        AuctionLog log = repository.findTopByAuctionIdOrderByCreatedAtDesc(auctionId)
-                .orElseThrow(() -> new IllegalArgumentException("Auction not found: " + auctionId));
-        log.setStatus("WIN");
-        log.setBidPrice(clearingPrice);
-        return repository.save(log);
+    private static void validateEvent(AuctionEvent event) {
+        if (event.getAuctionId() == null || event.getAuctionId().isBlank()) {
+            throw new IllegalArgumentException("auctionId is required on event");
+        }
+        if (event.getAuctionId().length() > 128) {
+            throw new IllegalArgumentException("auctionId exceeds 128 characters");
+        }
+        if (event.getStatus() == null || event.getStatus().isBlank()) {
+            throw new IllegalArgumentException("status is required on event");
+        }
     }
 }

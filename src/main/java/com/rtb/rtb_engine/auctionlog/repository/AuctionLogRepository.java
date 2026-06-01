@@ -6,5 +6,7 @@ import org.springframework.data.jpa.repository.JpaRepository;
 
 public interface AuctionLogRepository extends JpaRepository<AuctionLog, Long> {
 
-    Optional<AuctionLog> findTopByAuctionIdOrderByCreatedAtDesc(String auctionId);
+    Optional<AuctionLog> findByAuctionId(String auctionId);
+
+    boolean existsByAuctionId(String auctionId);
 }
