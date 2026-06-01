@@ -1,0 +1,12 @@
+# Docker profile: Redis/Kafka in Compose, PostgreSQL on your host machine
+spring:
+  datasource:
+    url: jdbc:postgresql://host.docker.internal:5432/postgres
+    username: postgres
+    password: root
+  data:
+    redis:
+      host: redis
+      port: 6379
+  kafka:
+    bootstrap-servers: kafka:9092
