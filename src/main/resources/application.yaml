@@ -57,10 +57,10 @@ rtb:
     enabled: true
     port: 8080
     boss-threads: 1
-    worker-threads: 4
+    # 0 = Netty default: availableProcessors * 2 (optimal for I/O-bound handlers)
+    worker-threads: 0
   bid:
     sla-ms: 100
-    default-tmax-ms: 100
   redis:
     campaign-budget-prefix: "campaign:budget:"
     bid-cache-prefix: "bid:cache:"

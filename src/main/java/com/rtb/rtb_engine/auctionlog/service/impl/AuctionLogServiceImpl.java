@@ -9,6 +9,7 @@ import java.util.Optional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -52,11 +53,15 @@ public class AuctionLogServiceImpl implements AuctionLogService {
         AuctionLog row = buildFromEvent(event);
         try {
             return repository.save(row);
-        } catch (DataIntegrityViolationException ex) {
-            log.warn("Concurrent insert for auction {}, merging", event.getAuctionId());
+        } catch (DataIntegrityViolationException | OptimisticLockingFailureException ex) {
+            // Two Kafka consumer threads raced to insert/update the same auction row.
+            // Re-read the winner's record and apply our event as a merge.
+            log.warn("Concurrent write for auction {} ({}), merging",
+                    event.getAuctionId(), ex.getClass().getSimpleName());
             return repository.findByAuctionId(event.getAuctionId())
                     .map(existing -> mergeEvent(existing, event))
-                    .orElseThrow(() -> ex);
+                    .orElseThrow(() -> new IllegalStateException(
+                            "Auction " + event.getAuctionId() + " disappeared after concurrent write", ex));
         }
     }
 

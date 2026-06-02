@@ -1,7 +1,5 @@
 package com.rtb.rtb_engine.bid.service;
 
-import java.util.Optional;
-
 public interface AuctionIdempotencyService {
 
     /**
