@@ -1,8 +1,7 @@
 package com.rtb.rtb_engine.bid.service.impl;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.rtb.rtb_engine.bid.service.AuctionIdempotencyService;
+import com.rtb.rtb_engine.bid.service.BidCacheService;
 import com.rtb.rtb_engine.bid.service.BiddingService;
 import com.rtb.rtb_engine.bid.sla.BidDeadline;
 import com.rtb.rtb_engine.campaign.service.CampaignBudgetService;
@@ -10,19 +9,27 @@ import com.rtb.rtb_engine.campaign.service.CampaignTargetingService;
 import com.rtb.rtb_engine.common.exception.DuplicateAuctionException;
 import com.rtb.rtb_engine.common.exception.SlaExceededException;
 import com.rtb.rtb_engine.event.model.AuctionEvent;
-import com.rtb.rtb_engine.event.producer.AuctionEventProducer;
+import com.rtb.rtb_engine.event.producer.AuctionEventPublisher;
 import com.rtb.rtb_engine.openrtb.model.BidRequest;
 import com.rtb.rtb_engine.openrtb.model.BidResponse;
-import java.time.Duration;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 
+/**
+ * Hot-path bidding service. Every Redis call is a single network round-trip.
+ * Kafka events are published asynchronously (fire-and-forget) to stay off the critical path.
+ *
+ * <p>SLA enforcement uses {@link BidDeadline} which tracks time via {@link System#nanoTime()}
+ * exclusively — a single monotonic clock with no dependency on wall-clock adjustments.
+ *
+ * <p>Dependencies injected via interfaces ({@link BidCacheService}, {@link AuctionIdempotencyService},
+ * {@link AuctionEventPublisher}) so all can be mocked without Mockito bytecode instrumentation.
+ */
 @Service
 @RequiredArgsConstructor
 @Slf4j
@@ -31,55 +38,52 @@ public class BiddingServiceImpl implements BiddingService {
     private final CampaignBudgetService campaignBudgetService;
     private final CampaignTargetingService campaignTargetingService;
     private final AuctionIdempotencyService idempotencyService;
-    private final AuctionEventProducer eventProducer;
-    private final StringRedisTemplate redisTemplate;
-    private final ObjectMapper objectMapper;
+    private final BidCacheService bidCacheService;
+    private final AuctionEventPublisher eventProducer;
 
     @Value("${rtb.bid.sla-ms}")
     private int slaMs;
 
-    @Value("${rtb.redis.bid-cache-prefix}")
-    private String bidCachePrefix;
-
-    @Value("${rtb.redis.bid-cache-ttl-seconds}")
-    private long bidCacheTtlSeconds;
-
     @Override
     public Optional<BidResponse> evaluate(BidRequest request) {
-        long start = System.currentTimeMillis();
         String auctionId = request.getId();
+
+        // BidDeadline captures startNanos at construction — use it for all timing.
         BidDeadline deadline = BidDeadline.fromTmaxAndSla(request.getTmax(), slaMs);
 
-        assertWithinSla(auctionId, start, deadline);
-
         if (request.getImp() == null || request.getImp().isEmpty()) {
-            publishNoBid(request, null, start, "missing_imp");
+            publishNoBid(request, null, deadline, "missing_imp");
             return Optional.empty();
         }
 
         BidRequest.Impression imp = request.getImp().get(0);
 
+        // Redis SETNX — registers this auction or detects a duplicate in one RTT.
         if (!idempotencyService.tryRegister(auctionId)) {
-            Optional<BidResponse> cached = readCache(auctionId);
+            // Duplicate: serve from cache if available, otherwise reject.
+            Optional<BidResponse> cached = bidCacheService.get(auctionId);
             if (cached.isPresent()) {
-                log.info("Duplicate auction {} — returning cached bid", auctionId);
+                log.info("Duplicate auction {} — returning cached bid ({}ms elapsed)",
+                        auctionId, deadline.elapsedMs());
                 return cached;
             }
             throw new DuplicateAuctionException(auctionId);
         }
 
         try {
-            Optional<BidResponse> cached = readCache(auctionId);
+            // Cache hit: a prior successful evaluation is still valid (e.g. retry from SSP).
+            Optional<BidResponse> cached = bidCacheService.get(auctionId);
             if (cached.isPresent()) {
                 return cached;
             }
 
-            assertWithinSla(auctionId, start, deadline);
+            // Guard: idempotency + cache read may have consumed some of the budget.
+            assertWithinSla(auctionId, deadline);
 
             List<String> campaigns = campaignTargetingService.resolveEligibleCampaigns(request, imp);
 
             for (String campaignId : campaigns) {
-                assertWithinSla(auctionId, start, deadline);
+                assertWithinSla(auctionId, deadline);
 
                 double bidPrice = calculateBidPrice(request, imp);
                 long bidCents = Math.round(bidPrice * 100);
@@ -87,44 +91,51 @@ public class BiddingServiceImpl implements BiddingService {
                 Optional<String> winner = campaignBudgetService.tryDeductBudget(campaignId, bidCents);
                 if (winner.isPresent()) {
                     BidResponse response = buildBidResponse(request, imp, campaignId, bidPrice);
-                    cacheBid(auctionId, response);
-                    publishBid(request, imp, campaignId, bidPrice, start);
-                    logTiming(auctionId, start, deadline, true);
+                    bidCacheService.put(auctionId, response);
+                    publishBid(request, imp, campaignId, bidPrice, deadline);
+                    logTiming(auctionId, deadline, true);
                     idempotencyService.markCompleted(auctionId);
                     return Optional.of(response);
                 }
             }
 
-            publishNoBid(request, imp, start, "no_budget");
+            publishNoBid(request, imp, deadline, "no_budget");
             idempotencyService.markCompleted(auctionId);
-            logTiming(auctionId, start, deadline, false);
+            logTiming(auctionId, deadline, false);
             return Optional.empty();
+
         } catch (SlaExceededException ex) {
-            publishNoBid(request, imp, start, "sla_exceeded");
+            publishNoBid(request, imp, deadline, "sla_exceeded");
             idempotencyService.markCompleted(auctionId);
             throw ex;
         }
     }
 
-    private void assertWithinSla(String auctionId, long start, BidDeadline deadline) {
+    // ─── SLA helpers ──────────────────────────────────────────────────────────
+
+    private void assertWithinSla(String auctionId, BidDeadline deadline) {
         if (deadline.isExpired()) {
-            long elapsed = deadline.elapsedMs(start);
+            long elapsed = deadline.elapsedMs();
             log.warn("SLA exceeded for auction {}: {}ms (budget {}ms)", auctionId, elapsed, deadline.budgetMs());
             throw new SlaExceededException(auctionId, elapsed, deadline.budgetMs());
         }
     }
 
-    private void logTiming(String auctionId, long start, BidDeadline deadline, boolean bid) {
-        long elapsed = deadline.elapsedMs(start);
+    private void logTiming(String auctionId, BidDeadline deadline, boolean bid) {
+        long elapsed = deadline.elapsedMs();
         if (elapsed > deadline.budgetMs()) {
             log.warn("SLA breach: auction {} {} in {}ms (budget {}ms)",
                     auctionId, bid ? "BID" : "NO_BID", elapsed, deadline.budgetMs());
         } else {
-            log.info("Auction {} {} in {}ms (budget {}ms)", auctionId, bid ? "BID" : "NO_BID", elapsed, deadline.budgetMs());
+            log.info("Auction {} {} in {}ms (budget {}ms)",
+                    auctionId, bid ? "BID" : "NO_BID", elapsed, deadline.budgetMs());
         }
     }
 
-    private void publishBid(BidRequest request, BidRequest.Impression imp, String campaignId, double bidPrice, long start) {
+    // ─── Kafka event publishing (async — never blocks the hot path) ───────────
+
+    private void publishBid(BidRequest request, BidRequest.Impression imp,
+                            String campaignId, double bidPrice, BidDeadline deadline) {
         eventProducer.publish(AuctionEvent.builder()
                 .eventType(AuctionEvent.EventType.BID)
                 .auctionId(request.getId())
@@ -133,11 +144,12 @@ public class BiddingServiceImpl implements BiddingService {
                 .domain(domain(request))
                 .campaignId(campaignId)
                 .status("BID")
-                .processingTimeMs(System.currentTimeMillis() - start)
+                .processingTimeMs(deadline.elapsedMs())
                 .build());
     }
 
-    private void publishNoBid(BidRequest request, BidRequest.Impression imp, long start, String reason) {
+    private void publishNoBid(BidRequest request, BidRequest.Impression imp,
+                              BidDeadline deadline, String reason) {
         eventProducer.publish(AuctionEvent.builder()
                 .eventType(AuctionEvent.EventType.NO_BID)
                 .auctionId(request.getId())
@@ -145,10 +157,12 @@ public class BiddingServiceImpl implements BiddingService {
                 .bidPrice(0.0)
                 .domain(domain(request))
                 .status("NO_BID")
-                .processingTimeMs(System.currentTimeMillis() - start)
+                .processingTimeMs(deadline.elapsedMs())
                 .build());
         log.debug("No-bid for auction {} reason={}", request.getId(), reason);
     }
+
+    // ─── Bid calculation & response building ──────────────────────────────────
 
     private String domain(BidRequest request) {
         return request.getSite() != null && request.getSite().getDomain() != null
@@ -190,28 +204,5 @@ public class BiddingServiceImpl implements BiddingService {
                                 .build()))
                         .build()))
                 .build();
-    }
-
-    private void cacheBid(String auctionId, BidResponse response) {
-        try {
-            String json = objectMapper.writeValueAsString(response);
-            redisTemplate.opsForValue().set(
-                    bidCachePrefix + auctionId, json, Duration.ofSeconds(bidCacheTtlSeconds));
-        } catch (JsonProcessingException e) {
-            log.warn("Failed to cache bid for {}", auctionId, e);
-        }
-    }
-
-    private Optional<BidResponse> readCache(String auctionId) {
-        String json = redisTemplate.opsForValue().get(bidCachePrefix + auctionId);
-        if (json == null) {
-            return Optional.empty();
-        }
-        try {
-            return Optional.of(objectMapper.readValue(json, BidResponse.class));
-        } catch (JsonProcessingException e) {
-            log.warn("Invalid bid cache for {}", auctionId, e);
-            return Optional.empty();
-        }
     }
 }
