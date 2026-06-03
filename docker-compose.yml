@@ -1,5 +1,10 @@
-# Uses your local PostgreSQL (postgres / root on localhost:5432).
-# Only Redis, Kafka, and the app run in Docker.
+# Infrastructure services for local development.
+# Run:  docker-compose up -d   (starts Redis + Kafka only)
+# Then: ./mvnw spring-boot:run  (runs the app locally, connects to localhost)
+#
+# Kafka advertises localhost:9092 so that the host-machine app can reconnect
+# to the broker after the initial metadata fetch (which is the root cause of
+# the classic "UnknownHostException: kafka" error in local dev).
 services:
   redis:
     image: redis:7-alpine
@@ -22,7 +27,9 @@ services:
       KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
       KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
       KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      # KEY FIX: advertise localhost:9092 (not kafka:9092) so that apps running
+      # on the host machine can resolve the broker address after the metadata fetch.
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
       KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
     healthcheck:
@@ -31,24 +38,3 @@ services:
       timeout: 10s
       retries: 15
       start_period: 30s
-
-  rtb-engine:
-    build: .
-    ports:
-      - "8080:8080"
-      - "8081:8081"
-    environment:
-      SPRING_PROFILES_ACTIVE: docker
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    depends_on:
-      redis:
-        condition: service_healthy
-      kafka:
-        condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:8081/actuator/health | grep -q UP"]
-      interval: 15s
-      timeout: 5s
-      retries: 10
-      start_period: 60s

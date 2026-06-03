@@ -1,4 +1,6 @@
-# Docker profile: Redis/Kafka in Compose, PostgreSQL on your host machine
+# Docker profile: Redis/Kafka in Compose, PostgreSQL on your host machine.
+# Kafka uses the INTERNAL listener (kafka:9093) — resolvable inside Docker network.
+# Local development uses localhost:9092 (EXTERNAL listener) — see application.yaml.
 spring:
   datasource:
     url: jdbc:postgresql://host.docker.internal:5432/postgres
@@ -9,4 +11,4 @@ spring:
       host: redis
       port: 6379
   kafka:
-    bootstrap-servers: kafka:9092
+    bootstrap-servers: kafka:9093

@@ -53,6 +53,8 @@ rtb:
   kafka:
     topic:
       auction-events: rtb.auction.events
+      impressions: rtb.impressions
+      bids: rtb.bids
   netty:
     enabled: true
     port: 8080
@@ -67,3 +69,20 @@ rtb:
     bid-cache-ttl-seconds: 300
     auction-idempotency-prefix: "auction:idempotent:"
     auction-idempotency-ttl-seconds: 3600
+    auction-window-prefix: "auction:window:"
+    auction-window-ttl-seconds: 30
+  auction:
+    window-ms: 100
+  bidder:
+    dsp-ids:
+      - DSP-Alpha
+      - DSP-Beta
+      - DSP-Gamma
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+    operationsSorter: alpha
+    tagsSorter: alpha
